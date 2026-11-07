@@ -46,6 +46,9 @@
 
     <string name="dash_projects">项目分析</string>
     <string name="dash_active_processes">在线进程</string>
+    <string name="dash_ipc_title">IPC 连接</string>
+    <string name="dash_ipc_summary">Hook 已注入 %1$d 个进程，IPC 已连接 %2$d 个</string>
+    <string name="dash_ipc_none">暂无 IPC 连接</string>
 
     <string name="dash_software_version">软件版本</string>
     <string name="dash_api_version">API 版本</string>

@@ -234,13 +234,17 @@ object IpcManager {
     fun activeTargets(): List<String> = activeTargets.keys.toList()
 
     fun isTargetAlive(packageName: String): Boolean {
-        val executor = activeTargets[packageName] ?: return false
-        return try {
-            executor.ping()
-        } catch (e: RemoteException) {
-            activeTargets.remove(packageName)
-            false
+        // 7.8：登记表已按 pkg:proc 分键（S4），只查裸包名会让"仅子进程在线"的包误判离线；聚合全部进程键。
+        var alive = false
+        for (key in keysOf(packageName)) {
+            val executor = activeTargets[key] ?: continue
+            try {
+                if (executor.ping()) alive = true
+            } catch (e: RemoteException) {
+                activeTargets.remove(key)
+            }
         }
+        return alive
     }
 
     /**
@@ -248,17 +252,22 @@ object IpcManager {
      * - 引擎级 = 自建 Binder 注册表（精确"JS 引擎活着"，但宿主进程死后为 0）；
      * - 框架级 = getRunningTargets() 中 UP_TO_DATE/RELOADING 的目标（框架可观测，宿主死后仍反映注入状态）；
      * 两者互补：宿主未运行时 Dashboard 不再误报 0。
+     * 注意：两者量的是不同东西——框架数只说明"钩子活着"，引擎数才是"IPC 已连"；
+     * Dashboard 必须把两者分开显示，否则"在线进程 1 但详情页未连接"会让人误以为计数错了
+     * （2026-11-07 真机诊断）。
      */
-    fun onlineCount(): Int {
-        val engine = activeTargets.size
-        val framework = try {
-            FrameworkState.current()?.getRunningTargets()
-                ?.count { t -> t.state == HookedTarget.State.UP_TO_DATE || t.state == HookedTarget.State.RELOADING }
-                ?: 0
-        } catch (_: Throwable) {
-            0
-        }
-        return maxOf(engine, framework)
+    fun onlineCount(): Int = maxOf(engineOnlineCount(), frameworkOnlineCount())
+
+    /** 引擎级在线进程数 = 自建 Binder 注册表大小（精确"IPC 已连"）。 */
+    fun engineOnlineCount(): Int = activeTargets.size
+
+    /** 框架级在线进程数 = 框架上报的 UP_TO_DATE/RELOADING 目标数（只说明"钩子活着"）。 */
+    fun frameworkOnlineCount(): Int = try {
+        FrameworkState.current()?.getRunningTargets()
+            ?.count { t -> t.state == HookedTarget.State.UP_TO_DATE || t.state == HookedTarget.State.RELOADING }
+            ?: 0
+    } catch (_: Throwable) {
+        0
     }
 
     /**

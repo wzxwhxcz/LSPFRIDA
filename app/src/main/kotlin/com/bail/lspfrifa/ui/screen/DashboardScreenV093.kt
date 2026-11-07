@@ -62,6 +62,8 @@ fun DashboardScreenV093(
     frameworkVersion: String = "",
     activeProjectCount: Int = 0,
     activeProcessCount: Int = 0,
+    ipcOnlinePackages: List<String> = emptyList(),
+    frameworkOnlineCount: Int = 0,
     onOpenSelector: () -> Unit = {},
 ) {
     val statusTitle = if (isXposedActive) {
@@ -121,6 +123,37 @@ fun DashboardScreenV093(
                             value = activeProcessCount.toString(),
                             modifier = Modifier.fillMaxWidth().weight(1f),
                         )
+                    }
+                }
+            }
+
+            // 2026-11-07 真机诊断："在线进程"是框架级与引擎级取较大者，只看数字分不清
+            // "钩子活着"还是"IPC 已连"，更看不出这个数是哪个包——此处把两者分开列出，
+            // 并列出 IPC 已连接的进程键（主进程=包名，子进程=pkg:proc）。
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = UiTokens.CardRadius,
+                    insideMargin = PaddingValues(horizontal = UiTokens.CardMarginH, vertical = UiTokens.CardMarginV),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(UiTokens.CardSpacing)) {
+                        Text(stringResource(R.string.dash_ipc_title), fontSize = UiTokens.TitleSize, fontWeight = FontWeight.Bold)
+                        Text(
+                            stringResource(R.string.dash_ipc_summary, frameworkOnlineCount, ipcOnlinePackages.size),
+                            fontSize = UiTokens.SubtitleSize,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                        if (ipcOnlinePackages.isEmpty()) {
+                            Text(
+                                stringResource(R.string.dash_ipc_none),
+                                fontSize = UiTokens.SubtitleSize,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        } else {
+                            ipcOnlinePackages.forEach { key ->
+                                Text(key, fontSize = UiTokens.SubtitleSize)
+                            }
+                        }
                     }
                 }
             }

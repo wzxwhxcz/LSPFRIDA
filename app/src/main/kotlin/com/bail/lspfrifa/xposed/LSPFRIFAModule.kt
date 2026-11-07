@@ -1167,7 +1167,9 @@ class LSPFRIFAModule : XposedModule() {
         }
     }
 
-    /** t17：初始注册失败后的有限重试（10×3s，守护线程）；用户打开模块 App 后自动恢复在线。 */
+    /** t17/S3：初始注册失败后的重试（10×3s 快重试后转 60s 永久低频重试，守护线程）；
+     *  用户打开模块 App 后自动恢复在线。旧实现 30 秒后 giveup，本代次永久失联
+     *  （2026-11-07 真机诊断：目标错过 30 秒窗口后，再打开宿主也永远连不上，只能杀进程）。 */
     private fun scheduleBinderReconnect(
         context: android.content.Context,
         packageName: String,
@@ -1177,25 +1179,27 @@ class LSPFRIFAModule : XposedModule() {
             var attempt = 0
             try {
                 // F9：热重载拆卸后旧代次的握手线程必须自己停，不能再把旧 Binder 注册回宿主
-                while (attempt < DEFERRED_CHECK_ATTEMPTS && isAlive(packageName)) {
+                while (isAlive(packageName)) {
                     attempt++
-                    Thread.sleep(DEFERRED_CHECK_DELAY_MS)
+                    val fast = attempt <= DEFERRED_CHECK_ATTEMPTS
+                    Thread.sleep(if (fast) DEFERRED_CHECK_DELAY_MS else SLOW_RETRY_MS)
                     if (registerIpcCall(context, packageName, server)) {
                         record(Log.INFO, "event=binder_handshake_recovered pkg=$packageName attempt=$attempt")
                         return@Thread
+                    }
+                    if (attempt == DEFERRED_CHECK_ATTEMPTS) {
+                        // 快重试耗尽的转折点：转低频永久重试，不是放弃（与 runDeferredCheckLoop 的 S3 修复同构）
+                        record(
+                            Log.WARN,
+                            "event=binder_reconnect_slow pkg=$packageName " +
+                                "-> slow_retry_every_s=${SLOW_RETRY_MS / 1000}",
+                        )
                     }
                 }
             } catch (_: InterruptedException) {
                 return@Thread
             }
             // 拆卸导致的退出不是"放弃"：别把热重载的静默收尾报成失败
-            if (isAlive(packageName)) {
-                record(
-                    Log.WARN,
-                    "event=binder_reconnect_giveup pkg=$packageName attempts=$attempt " +
-                        "(本代次不再重试；配置面恢复/下次目标启动时重新握手)"
-                )
-            }
         }.apply {
             isDaemon = true
             name = "lspfrifa-binder-reconnect"

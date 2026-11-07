@@ -68,11 +68,18 @@ class MainActivity : ComponentActivity() {
     // activeTargets 是宿主进程内存注册表，进程重启/目标进程变化后需要主动刷新 UI，
     // 否则首页"在线进程"停留在旧值。
     private val onlineProcessCount = mutableIntStateOf(0)
+    // 2026-11-07 真机诊断：首页"在线进程"是框架级与引擎级取较大者，只看数字分不清
+    // "钩子活着"还是"IPC 已连"，更看不出这个数是哪个包——故把 IPC 已连接的包名列表
+    // 与框架级计数也做成状态，随 onResume 一起刷新，供 Dashboard 分开展示。
+    private val ipcOnlinePackages = mutableStateOf<List<String>>(emptyList())
+    private val frameworkOnlineCount = mutableIntStateOf(0)
 
     override fun onResume() {
         super.onResume()
         // R1.2：框架级（getRunningTargets）+ 引擎级（注册表）取较大者，宿主不在时仍反映注入状态
         onlineProcessCount.intValue = IpcManager.onlineCount()
+        ipcOnlinePackages.value = IpcManager.activeTargets()
+        frameworkOnlineCount.intValue = IpcManager.frameworkOnlineCount()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -405,6 +412,8 @@ class MainActivity : ComponentActivity() {
                             frameworkVersion = frameworkVersion,
                             activeProjectCount = projects.size,
                             activeProcessCount = onlineProcessCount.intValue,
+                            ipcOnlinePackages = ipcOnlinePackages.value,
+                            frameworkOnlineCount = frameworkOnlineCount.intValue,
                             onOpenSelector = { scope.launch { pagerState.animateScrollToPage(1) } }
                         )
 
