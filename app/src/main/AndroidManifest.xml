@@ -7,6 +7,16 @@
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
 
+    <!--
+      包可见性（brief 任务二·立刻能试的小修）：authority 形式的 <queries> 让本模块自身
+      可以看到 provider。注意这只解决**本模块进程**的可见性问题；被 hook 的第三方目标
+      App 无法替它加 <queries>，所以 provider 仍然只能当兜底通道 —— 主通道是 remote prefs。
+    -->
+    <queries>
+        <provider android:authorities="${applicationId}.config_provider" />
+        <package android:name="io.github.libxposed" />
+    </queries>
+
     <!-- 官方放行方式：overrideLibrary 必须放在 <uses-sdk> 标签内（非 <application>！）——
          允许合并 minSdk 33 的 miuix-blur（运行时已由 isRuntimeShaderSupported gate 安全降级） -->
     <uses-sdk tools:overrideLibrary="top.yukonga.miuix.kmp.blur" />
@@ -29,7 +39,7 @@
             android:value="在 App 内直接跑 Frida 脚本 —— 不用 frida-server，不用连电脑" />
         <meta-data
             android:name="xposedminversion"
-            android:value="82" />
+            android:value="102" />
         <meta-data
             android:name="xposedscope"
             android:resource="@array/xposed_scope" />

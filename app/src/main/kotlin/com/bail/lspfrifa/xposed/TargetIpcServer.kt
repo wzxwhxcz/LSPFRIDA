@@ -130,6 +130,11 @@ class TargetIpcServer(
     }
 
     override fun unloadScript() {
+        // 必须先卸 LSPlant 手柄再卸引擎：LSP.hook 注册的 Java hook 跨脚本存活，
+        // 只 unload 引擎会让拦截继续挂着 —— 之后每次命中都走 dispatcher=0 的兜底路径
+        // （500ms 超时 + 同步日志），表现为"点了停止脚本，目标 App 还是卡"。
+        // 与 loadScript 的顺序对称（那里也是先 unhookAll）。
+        try { hookRouter?.unhookAll() } catch (_: Throwable) {}
         try { GumJsBridge.unloadScript() } catch (_: Throwable) {}
     }
 
@@ -197,7 +202,11 @@ class TargetIpcServer(
         val context = appContext ?: return false
         val binder = asBinder()
         return try {
-            val extras = Bundle().apply { putBinder(RECONNECT_KEY, binder) }
+            val extras = Bundle().apply {
+                putBinder(RECONNECT_KEY, binder)
+                // S4：与 LSPFRIFAModule 两处 register_ipc 同键同语义（宿主据完整进程名分键）
+                LSPFRIFAModule.processNameOf(context)?.let { putString(LSPFRIFAModule.KEY_PROCESS_NAME, it) }
+            }
             val result = context.contentResolver.call(
                 Uri.parse(PROVIDER_URI), REGISTER_METHOD, targetPackage, extras
             )

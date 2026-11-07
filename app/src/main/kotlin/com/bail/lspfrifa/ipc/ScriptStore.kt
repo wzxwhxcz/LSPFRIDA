@@ -95,9 +95,16 @@ object ScriptStore {
         null
     }
 
-    /** D15：包名 -> 专属 group 名（包名字符集本就安全，无需 hash）。 */
+    /**
+     * D15：包名 -> 专属 group 名。
+     *
+     * 映射必须**单射**：旧实现 `replace('.','_')` 让 `com.a_b` 与 `com.a.b` 撞到同一 group，
+     * 会导致两个目标互相覆盖/投错脚本（跨目标数据泄漏）。本编码 `'_' -> "_5f"`、`'.' -> "_"`，
+     * 因 '_' 永不被编码成裸 '_'，故可逆、无碰撞。
+     * 与模块侧 LSPFRIFAModule.scriptGroupOf 严格一致（改动必须双端同步）。
+     */
     fun scriptGroupOf(packageName: String): String =
-        "lspfrifa_s_" + packageName.replace('.', '_').replace('-', '_')
+        "lspfrifa_s_" + packageName.replace("_", "_5f").replace('.', '_')
 
     /** 是否已连接框架（决定远程写入是否可用）。 */
     fun isRemoteAvailable(): Boolean = remotePrefs(REMOTE_GROUP) != null
@@ -154,6 +161,9 @@ object ScriptStore {
         }
 
         Log.i(TAG, "脚本已保存: pkg=" + packageName + " bytes=" + bytes + " group=" + group)
+        // R1：推进控制面代次 —— 目标进程的 RemoteConfigWatcher 据此发现"该热更了"。
+        // 这是 Binder 通道不可用（provider 解析不到）时**唯一**生效的热更信号。
+        bumpRev(packageName, unload = false)
         return SaveResult.OK
     }
 
@@ -185,6 +195,8 @@ object ScriptStore {
             ?.remove(legacyScriptKey(packageName))
             ?.apply()
         clearFailCount(packageName)
+        // 通知目标进程立即卸载（provider 不可达时这是唯一生效的停止通道）
+        bumpRev(packageName, unload = true)
     }
 
     // ---- 导入备份 / 撤销（D7；只存本地，不占 Binder） ----
@@ -243,20 +255,54 @@ object ScriptStore {
 
     private fun circuitKey(packageName: String) = "circuitOpen." + packageName
 
+    // ---- 控制面代次（R1：libxposed:service 无推送原语，目标侧按 rev 轮询） ----
+    //
+    // 宿主每次"要目标做什么"（热更/停止/合闸）都推进一次 rev；目标进程的
+    // RemoteConfigWatcher 以 1s（活跃）/5s（空闲）读 REMOTE_GROUP（**小数据组**，正文在专属
+    // group，不进这里），据 rev 变化触发 reload/unload。unload 与 rev 同一次 commit 写入，
+    // 因此"停止"不会与"热更"错配。
+    // 键名与模块侧 LSPFRIFAModule.revKey / unloadKey 严格一致（改动必须双端同步）。
+
+    private fun revKey(packageName: String) = "rev." + packageName
+
+    private fun unloadKey(packageName: String) = "unload." + packageName
+
+    /**
+     * 推进控制面代次（并可选设置"停止"标记）。
+     * @return 新代次；框架不可用/写入被拒返回 -1（调用方据此降级提示，不抛）
+     */
+    fun bumpRev(packageName: String, unload: Boolean = false): Int {
+        val prefs = remotePrefs(REMOTE_GROUP) ?: return -1
+        val next = prefs.getInt(revKey(packageName), 0) + 1
+        val ok = runCatching {
+            prefs.edit()
+                .putInt(revKey(packageName), next)
+                .putBoolean(unloadKey(packageName), unload)
+                .commit()
+        }.getOrDefault(false)
+        if (!ok) {
+            Log.e(TAG, "控制面代次写入被拒绝: pkg=" + packageName + " rev=" + next)
+            return -1
+        }
+        return next
+    }
+
     /** 连续失败阈值：达此值自动断闸（D12 = 3）。 */
     const val CIRCUIT_THRESHOLD = 3
 
-    /** 合闸（允许再次尝试注入）：同时清失败计数。 */
+    /** 合闸（允许再次尝试注入）：同时清失败计数，并推进 rev 让目标进程立即重载。 */
     fun closeCircuit(packageName: String) {
         clearFailCount(packageName)
-        remotePrefs(REMOTE_GROUP)?.edit()?.remove(circuitKey(packageName))?.apply()
+        remotePrefs(REMOTE_GROUP)?.edit()?.remove(circuitKey(packageName))?.commit()
         metaPrefs()?.edit()?.remove(circuitKey(packageName))?.apply()
+        bumpRev(packageName, unload = false)
         Log.i(TAG, "熔断已合闸: pkg=" + packageName)
     }
 
     /** 断闸（停止对该目标的注入尝试）。写 remote prefs 以便目标进程下次启动读到。 */
     fun openCircuit(packageName: String) {
-        remotePrefs(REMOTE_GROUP)?.edit()?.putBoolean(circuitKey(packageName), true)?.apply()
+        // commit()：目标进程轮询读到的是"已落库"的结果，apply() 的异步窗口会让断闸漏一轮
+        remotePrefs(REMOTE_GROUP)?.edit()?.putBoolean(circuitKey(packageName), true)?.commit()
         metaPrefs()?.edit()?.putBoolean(circuitKey(packageName), true)?.apply()
         Log.w(TAG, "熔断已断闸: pkg=" + packageName)
     }
@@ -300,7 +346,9 @@ object ScriptStore {
 
     private fun writeEnabled(set: Set<String>) {
         targetsPrefs()?.edit()?.putStringSet(KEY_ENABLED, set)?.apply()
-        remotePrefs(REMOTE_GROUP)?.edit()?.putStringSet(KEY_ENABLED, set)?.apply()
+        // commit()：目标进程在宿主写入返回后立刻可能轮询 remote prefs，apply() 的异步窗口会造成
+        // "刚开开关但目标进程读不到"（旧实现的 UNKNOWN→30s 重试正是被这个窗口放大的）
+        remotePrefs(REMOTE_GROUP)?.edit()?.putStringSet(KEY_ENABLED, set)?.commit()
     }
 
     fun isTargetEnabled(packageName: String): Boolean {

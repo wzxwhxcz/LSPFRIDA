@@ -27,8 +27,8 @@ class LSPFRIFAModule : XposedModule() {
 
         // R1.1：框架远程 prefs 双端键约定（与宿主 ScriptStore.REMOTE_GROUP/KEY_ENABLED/scriptKey 严格一致；
         // 宿主经 XposedService 写，模块经 XposedInterface 只读——不依赖宿主进程存活）
-        private const val REMOTE_GROUP = "lspfrifa_config"
-        private const val KEY_ENABLED = "enabled"
+        internal const val REMOTE_GROUP = "lspfrifa_config"
+        internal const val KEY_ENABLED = "enabled"
 
         /** 旧键（升级前数据，仅回退读）。 */
         private fun scriptKey(pkg: String) = "script." + pkg
@@ -36,15 +36,32 @@ class LSPFRIFAModule : XposedModule() {
         /** D15：指针键 -> 该包专属 group 名。 */
         private fun scriptGroupPointerKey(pkg: String) = "scriptgroup." + pkg
 
-        /** D15：专属 group 名（与宿主 ScriptStore.scriptGroupOf 严格一致）。 */
-        private fun scriptGroupOf(pkg: String) =
-            "lspfrifa_s_" + pkg.replace('.', '_').replace('-', '_')
+        /**
+         * D15：专属 group 名（与宿主 ScriptStore.scriptGroupOf 严格一致，改动必须双端同步）。
+         *
+         * 编码必须**单射**：旧实现 `replace('.','_')` 让 `com.a_b` 与 `com.a.b` 落到同一 group
+         * → 两个目标的脚本互相覆盖/投错。现将 '_' 转义为 "_5f" 再转 '.'，故可逆无碰撞。
+         */
+        internal fun scriptGroupOf(pkg: String) =
+            "lspfrifa_s_" + pkg.replace("_", "_5f").replace('.', '_')
 
         /** D15：专属 group 内的键。 */
         private const val INNER_KEY_CODE = "code"
 
         /** D12：熔断闸键（与宿主 ScriptStore.circuitKey 严格一致）。闸断 = 不尝试注入。 */
-        private fun circuitKey(pkg: String) = "circuitOpen." + pkg
+        internal fun circuitKey(pkg: String) = "circuitOpen." + pkg
+
+        /**
+         * R1：控制面代次键（与宿主 ScriptStore.revKey / unloadKey 严格一致）。
+         *
+         * 为何需要：libxposed:service **没有**配置推送原语（javap 实核 102：IXposedService 只有
+         * scope/热重载/remote prefs/remote files，无变更回调），目标进程无法被"通知"，
+         * 只能自己按 [RemoteConfigWatcher] 的节奏重读本组并比较 rev。
+         */
+        internal fun revKey(pkg: String) = "rev." + pkg
+
+        /** R1：停止标记（与 rev 同一次 commit 写入，因此不会与热更错配）。 */
+        internal fun unloadKey(pkg: String) = "unload." + pkg
 
         /**
          * D3③：类加载监听开关（与宿主 HookModeStore.KEY_LOADCLASS_WATCH 严格一致）。
@@ -88,6 +105,43 @@ class LSPFRIFAModule : XposedModule() {
         private const val DEFERRED_CHECK_ATTEMPTS = 10
         private const val DEFERRED_CHECK_DELAY_MS = 3000L
 
+        /**
+         * S3：快速重试（10×3s）耗尽后的**低频永久**重试间隔（60s，无上限）。
+         *
+         * 旧实现在 30s 后 giveup，日志还写着"宿主恢复后自动重试"—— 那是假的：初始握手失败时
+         * 根本没有 linkToDeath（无 receiver 即无死亡监听），"宿主恢复"这个事件没有任何
+         * 事件源会叫醒我们。于是宿主被 MIUI 清后台 / 用户两分钟后才打开 → 该目标进程此后
+         * **永久**无日志、无热更通道，只能杀进程。一次 prefs 读 / 一次 provider call 每分钟的
+         * 成本可忽略。停止条件 = 进程退出（守护线程）或热重载拆卸（[generationAlive]）。
+         */
+        private const val SLOW_RETRY_MS = 60_000L
+
+        /** F9：热重载推送载荷键（宿主 IpcManager 用同一组字面量塞进 hotReloadModule 的 Bundle）。 */
+        internal const val KEY_ACTION = "lspfrifa.action"
+        internal const val KEY_REV = "lspfrifa.rev"
+        internal const val ACTION_RELOAD = "reload"
+        internal const val ACTION_STOP = "stop"
+
+        /** S4：register_ipc extras 键，值 = 完整进程名（主进程=包名，子进程=pkg:proc）。宿主 IpcManager.registerTarget 读取。 */
+        internal const val KEY_PROCESS_NAME = "process_name"
+
+        /**
+         * S4：本进程名（多进程目标里同一个包会有多个进程各自注册，宿主据此分键；AIDL 不变）。
+         *
+         * fail-open 纪律：任何一步失败返回 null，宿主退回按包名注册（与改动前行为一致），
+         * 绝不让"拿不到进程名"变成"注册不了"。API 28+ 走 [android.app.Application.getProcessName]；
+         * 26/27 走 ActivityThread 反射；ApplicationInfo.processName 只对主进程正确，故放最后。
+         */
+        internal fun processNameOf(context: android.content.Context): String? = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                android.app.Application.getProcessName()
+            } else {
+                Class.forName("android.app.ActivityThread")
+                    .getDeclaredMethod("currentProcessName")
+                    .invoke(null) as? String
+            }
+        }.getOrNull() ?: runCatching { context.applicationInfo.processName }.getOrNull()
+
         // 系统关键进程：即便用户误选也不注入，避免系统不稳定
         private val SYSTEM_CRITICAL = setOf(
             "com.android.systemui",
@@ -105,6 +159,45 @@ class LSPFRIFAModule : XposedModule() {
      */
     @Volatile
     private var earlyRouter: HookRouter? = null
+
+    /**
+     * F2：提前线程完成闩锁。Application 阶段若发现提前线程还在跑（引擎正在加载），
+     * 短暂等待它把脚本载完，而不是抢在它前面另建一个 Router。
+     */
+    private val earlyLatches =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.CountDownLatch>()
+
+    /**
+     * S3/F8：每包的运行期句柄（路由 + 是否只建了路由还没跑完初始化链）。
+     * 替代原来单独的 configWatchers 映射：轮询器的生命周期与"路由是否存在"是同一件事
+     * （F8 要求轮询先于路由存在，enable 动作再按需把路由建出来），一张表就不会出现
+     * "有轮询没路由 / 有路由没轮询"的半状态。
+     */
+    private class RuntimeSlot(
+        /** 提前阶段（onPackageReady）就能给出的路由；轮询先于初始化链时不为 null。 */
+        @Volatile var router: HookRouter? = null,
+        /** true = 本包还没跑过 [runInitChain]（引擎/IPC 通道都缺）；enable 动作必须补跑它，只 reload 脚本会残缺。 */
+        @Volatile var needsInit: Boolean = true,
+        /** Application 阶段回填：DISABLED 的目标被用户改启用时，补跑初始化链需要它。 */
+        @Volatile var app: android.app.Application? = null,
+        @Volatile var watcher: RemoteConfigWatcher? = null,
+        /**
+         * F9：代次失效标志。热重载拆卸时置位，所有基于它的旧重试循环自行退出 ——
+         * 否则旧代次的线程会在新代次重建后继续跑（文档明确要求旧代次停掉全部模块线程）。
+         */
+        val alive: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(true),
+    )
+
+    private val runtimes = java.util.concurrent.ConcurrentHashMap<String, RuntimeSlot>()
+
+    /**
+     * S6：已过 Application 阶段的补跑防重入（按包）。
+     *
+     * 为何需要独立集合而不是复用 earlyAttempted：热重载路径下 earlyAttempted 里已经有该包，
+     * 但"提前线程跑过"与"Application 阶段的初始化链跑过"是两件事 —— 前者不建 TargetIpcServer、
+     * 不握手、不装 TargetIpcServer 的消息回调，不能替代后者。
+     */
+    private val applicationPhaseStarted = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     /**
      * D14：统一事件日志（本地 logcat + 早期 ring buffer）。
@@ -164,8 +257,33 @@ class LSPFRIFAModule : XposedModule() {
         if (targetPackage in SYSTEM_CRITICAL) return
 
         val appClassLoader = param.classLoader
+
+        // 【F2 修复】路由的构造与**发布**必须在本同步段完成，不能等后台线程。
+        //
+        // 旧顺序：后台线程先 getRemotePreferences → loadLibrary(39 MB) → GumJsBridge.init()
+        // → 才 earlyRouter = router。而框架在 onPackageReady 返回后立刻继续创建 Application，
+        // 于是 Application 阶段常见**更早**到达，看到 earlyRouter == null 就另建 Router_B，
+        // 并把三个进程级槽位（syncHandler / messageCallback）指向 B；后台线程随后又把它们
+        // 指回 Router_A —— 结果是"提前阶段挂的 hook 手柄无人释放 + 日志整条断掉"。
+        //
+        // HookRouter 构造只赋值字段（零 IO、零 native），因此可以安全地放进同步段。
+        val router = HookRouter(
+            targetPackage = targetPackage,
+            targetLoader = appClassLoader,
+            appContext = null,
+            hooker = { m -> hook(m) },
+            hostLog = { msg -> record(Log.INFO, msg) },
+        )
+        earlyRouter = router
+        val latch = java.util.concurrent.CountDownLatch(1)
+        earlyLatches[targetPackage] = latch
+
         Thread {
-            runEarlyInject(targetPackage, appClassLoader)
+            try {
+                runEarlyInject(targetPackage, appClassLoader, router)
+            } finally {
+                latch.countDown()
+            }
         }.apply {
             isDaemon = true
             name = "lspfrifa-early"
@@ -178,7 +296,7 @@ class LSPFRIFAModule : XposedModule() {
      * 不在这里做的：register_ipc 握手、日志上行、Toast —— 它们都要 Context，
      * 留在 Application 阶段的 [runInitChain] 完成（后者仅在 earlyScriptLoaded 置位时才跳过重载）。
      */
-    private fun runEarlyInject(targetPackage: String, appClassLoader: ClassLoader) {
+    private fun runEarlyInject(targetPackage: String, appClassLoader: ClassLoader, router: HookRouter) {
         try {
             if (!earlyAttempted.add(targetPackage)) {
                 record(Log.INFO, "event=early_skip_already pkg=" + targetPackage)
@@ -208,19 +326,9 @@ class LSPFRIFAModule : XposedModule() {
                 return
             }
 
-            // ① 引擎（无任何依赖）
+            // ① 引擎（无任何依赖）——router 已由 onPackageReady 同步段构造并发布
             System.loadLibrary("gumjs_bridge")
             GumJsBridge.init()
-
-            // ② hook 路由（用 param.classLoader，非 getDefaultClassLoader）
-            val router = HookRouter(
-                targetPackage = targetPackage,
-                targetLoader = appClassLoader,
-                appContext = null,
-                hooker = { m -> hook(m) },
-                hostLog = { msg -> record(Log.INFO, msg) },
-            )
-            earlyRouter = router
 
             // ②.5 同步安装通道（契约 §2）：Java.use().m.implementation 的**同步反馈**落点。
             //
@@ -251,7 +359,7 @@ class LSPFRIFAModule : XposedModule() {
                     runCatching {
                         Log.i("LSPFRIFA-Frida", "[" + targetPackage + "] " + message)
                         try {
-                            if (earlyRouter?.tryHandle(message) == true) return@runCatching
+                            if (router.tryHandle(message)) return@runCatching
                         } catch (t: Throwable) {
                             record(Log.WARN, "event=early_dispatch_err err=" + t.message)
                         }
@@ -350,24 +458,181 @@ class LSPFRIFAModule : XposedModule() {
             }
             record(Log.INFO, "event=app_hook_armed pkg=$targetPackage")
         } catch (t: Throwable) {
-            log(Log.ERROR, TAG, "event=arm_failed pkg=$targetPackage err=${t.message}", t)
+            // F7/S7：这是整条注入链的唯一入口，装不上就没有任何后续 —— 必须让用户看见（record 进 ring buffer）
+            record(Log.ERROR, "event=arm_failed pkg=$targetPackage err=${t.message}")
         }
+
+        // 【F8 修复 · 核心】控制面轮询**无条件、尽早**启动，与"是否启用"的判定完全解耦。
+        //
+        // 旧实现在 runInitChain 里才 startConfigWatcher，而 runInitChain 只对 ENABLED/UNKNOWN
+        // 可达 ⇒ 进程启动时是 DISABLED 的目标永远不会有轮询器 ⇒ 用户之后在宿主 UI 勾选它
+        // （宿主写 KEY_ENABLED + rev 进 remote prefs）时，**已在运行的目标进程无动于衷**，
+        // 必须重启才生效。改成"开关决策与加载决策分开"后：
+        //   轮询器（空闲 5s 转）发现 enabled 翻转 → onEnable → 按需跑初始化链（needsInit）。
+        //
+        // 纪律（不能回退的约束）：这里只把 onPackageReady 已构造好的 **HookRouter**（构造仅赋值字段，
+        // 零 IO/零 native）放进 RuntimeSlot；真正的重活（39 MB 引擎 + 脚本）全部留在初始化链里 ——
+        // 用户从未启用的目标依旧不会加载引擎，与改动前一致。
+        //
+        // shortcut: 轮询是兜底路径（框架可热重载但可能回 HOT_RELOAD_UNSUPPORTED），故无条件的它必须留在这里，
+        //   热重载推送只作加速；若上游给出配置变更推送原语，才可以把轮询降级/去掉。
+        startConfigWatcher(targetPackage, earlyRouter)
+    }
+
+    // ==================== F9：PUSH 面（框架发起热重载，宿主 hotReloadModule(extras) 送达） ====================
+
+    /**
+     * F9：框架要换掉本代次代码 → 这里做**真拆卸**，不是记个标志位。
+     *
+     * 为何必须真拆（上游 javadoc 契约）：返回 true 即声明"旧代次可退役"，框架随后换代码；
+     * 换完后本实例的线程/hook 仍跑在旧代码上，每次热更泄漏一批，且旧代次线程会与新代次
+     * 抢同一份进程级资源（syncHandler / messageCallback）。
+     *
+     * 载荷 [KEY_ACTION]/[KEY_REV] 由宿主 hotReloadModule(extras) 塞入（宿主侧常量
+     * IpcManager.PUSH_KEY_ACTION/PUSH_KEY_REV，字面量必须逐字一致）。
+     * **空载荷 = 裸热重载** → 按 reload 处理，绝不解释成 stop（那会把一次热更变成永久停用）。
+     */
+    override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean = try {
+        val extras = param.extras
+        val action = extras?.getString(KEY_ACTION) ?: ACTION_RELOAD
+        record(
+            Log.INFO,
+            "event=hot_reloading action=" + action +
+                " rev=" + (extras?.getLong(KEY_REV, -1L) ?: -1L) +
+                " pkgs=" + runtimes.keys,
+        )
+        teardownGeneration(param)
+        true
+    } catch (t: Throwable) {
+        // 拆卸失败宁可让框架报 FAILED：返回 true 会让旧 hook 在新代码下继续命中（未定义行为）
+        record(Log.ERROR, "event=hot_reloading_failed err=" + t.message)
+        false
+    }
+
+    /**
+     * F9：拆掉本代次持有的全部进程级资源。
+     *
+     * 顺序不可颠倒：先置 [RuntimeSlot.alive]（让重试循环自己退出）→ 停轮询 → 卸 hook → 最后
+     * 卸脚本引擎。反过来会在卸引擎的瞬间仍有 hook 命中，cpp 回调已释放的 JS 对象。
+     */
+    private fun teardownGeneration(param: XposedModuleInterface.HotReloadingParam) {
+        runtimes.values.forEach { slot ->
+            slot.alive.set(false)
+            slot.watcher?.stop()
+            slot.watcher = null
+            slot.router?.let { r -> runCatching { r.unhookAll() } }
+        }
+        runCatching { GumJsBridge.unloadScript() }
+        // 旧代次的闭包捕获旧实例：不清掉会被新代次的 native 回调继续调用
+        runCatching { GumJsBridge.registerMessageCallback(null) }
+        runCatching { GumJsBridge.setSyncHandler(null) }
+        // 交棒（契约）：新代次唯一的 Application 来源。无 Application（还没过 App 阶段）就交 null
+        param.setSavedInstanceState(runtimes.values.mapNotNull { it.app }.firstOrNull())
+        record(Log.INFO, "event=generation_torn_down pkgs=" + runtimes.keys)
+    }
+
+    /**
+     * F9/S6：新代次重建 —— **已过 Application 阶段**的唯一补跑入口。
+     *
+     * 为何只能在这里补跑：上游明文"热重载后不会重放 package 生命周期回调"，即
+     * onPackageLoaded/onPackageReady 不会再被调用；而本进程的 Application.onCreate 早已执行过，
+     * callApplicationOnCreate 钩子也不会再命中。若不在本回调里直接用交棒过来的 Application
+     * 重建，热重载后整个模块静默死掉（这正是 applicationPhaseStarted 那条死路径要补的洞）。
+     */
+    override fun onHotReloaded(param: XposedModuleInterface.HotReloadedParam) {
+        val action = param.extras?.getString(KEY_ACTION) ?: ACTION_RELOAD
+        // 旧代次手柄随换代码已作废，这里只是兜底释放，异常不阻断重建
+        runCatching { param.oldHookHandles.forEach { it.unhook() } }
+        if (action == ACTION_STOP) {
+            record(Log.INFO, "event=hot_reloaded_stopped pkg=" + param.processName)
+            return
+        }
+        val app = param.savedInstanceState as? android.app.Application
+        if (app == null) {
+            // shortcut: 只覆盖"App 阶段之后的热重载"，App 之前的热重载要等目标进程重启；如需即时生效应在 onModuleLoaded 重装 callApplicationOnCreate 钩子。
+            record(Log.WARN, "event=hot_reloaded_no_app pkg=" + param.processName + " (等下次目标启动)")
+            return
+        }
+        // 进程名 -> 包名（主进程二者相同，子进程 com.x:push 取冒号前）
+        val targetPackage = processNameOf(app)?.substringBefore(':')
+            ?: param.processName.substringBefore(':')
+        record(Log.INFO, "event=hot_reloaded pkg=$targetPackage rev=" + (param.extras?.getLong(KEY_REV, -1L) ?: -1L))
+        runInitChain(targetPackage, app)
+    }
+
+    /** S3/F9：本包代次是否仍存活（热重载拆卸后旧重试循环据此退出）。 */
+    private fun isAlive(targetPackage: String): Boolean =
+        runtimes[targetPackage]?.alive?.get() ?: true
+
+    /**
+     * 加载 native 引擎（幂等）。
+     *
+     * 热重载后新代次再调 loadLibrary 会抛 "already loaded in another classloader" ——
+     * 库确实已在进程里，继续用即可，绝不能因为这一句中止整条初始化链。
+     */
+    private fun ensureEngineLoaded() {
+        runCatching { System.loadLibrary("gumjs_bridge") }
+            .onFailure { record(Log.WARN, "event=engine_load_skipped err=" + it.message) }
+        GumJsBridge.init()
     }
 
     /** Application 就绪后执行完整初始化链。 */
     private fun onApplicationCreated(targetPackage: String, app: android.app.Application) {
+        // S6：每代次每包只进一次。三条路（callApplicationOnCreate 钩子 / 延迟检查 / 轮询启用）
+        // 都会到这里，而 runInitChain 只在链末尾才把 needsInit 置 false —— 并发重入会造出
+        // 两个 TargetIpcServer 和两次 39 MB 引擎初始化。
+        if (!applicationPhaseStarted.add(targetPackage)) {
+            record(Log.INFO, "event=app_phase_skip_dup pkg=$targetPackage")
+            return
+        }
+        // F8：无论启用与否都回填 Application —— DISABLED 的目标被用户在宿主 UI 改启用时，
+        // 轮询器要靠它补跑初始化链（此刻早于下一次轮询，无竞态）。
+        runtimes.getOrPut(targetPackage) { RuntimeSlot() }.app = app
         when (checkTargetEnabled(app, targetPackage)) {
             TargetCheck.DISABLED -> {
-                log(Log.INFO, TAG, "event=skip_not_selected pkg=$targetPackage")
+                record(Log.INFO, "event=skip_not_selected pkg=$targetPackage")
             }
             TargetCheck.ENABLED -> {
                 runInitChain(targetPackage, app)
             }
             TargetCheck.UNKNOWN -> {
-                // Provider 此时不可达（宿主未运行/force-stop/可见性等），延迟重试而不是直接放弃
+                // 【F1 修复 · 核心】"无法确定"不等于"不要注入"。
+                //
+                // 旧实现在这里只做 scheduleDeferredInit(10×3s) 然后 giveup —— 真机上
+                // provider 解析不到（双开/分身跨 userId、HMA 类隐藏模块、宿主被 force-stop、
+                // 目标 manifest 无 <queries>）时就是这条分支，结果是引擎不加载、hook 不安装。
+                // 但注入本身**不需要** Context/Provider（remote prefs 由框架 daemon 提供）。
+                //
+                // 新语义：先照常注入（降级：无 Binder 日志/热更通道，改由 RemoteConfigWatcher
+                // 轮询控制面发现热更/停止），同时后台继续尝试握手——宿主一旦可达就补上通道。
+                record(Log.WARN, "event=target_check_unknown_degrade pkg=$targetPackage (注入继续，仅降级 IPC)")
+                runInitChain(targetPackage, app)
                 scheduleDeferredInit(targetPackage, app)
             }
         }
+    }
+
+    /**
+     * F2：取提前阶段的路由，必要时**等它把脚本载完**。
+     *
+     * 为什么要等：`onPackageReady` 返回后框架立刻创建 Application，而提前线程还在
+     * `loadLibrary`（39 MB）+ `GumJsBridge.init()`。如果这里不等，会走进
+     * `earlyRouter == null` 分支另建 Router_B —— 然后提前线程又把 syncHandler /
+     * messageCallback 指回 Router_A，造成"hook 手柄无人释放 + 日志整条断"。
+     *
+     * 超时（800ms）后**仍然复用已发布的 router**（它在同步段就发布了，所以正常不会 null），
+     * 只是不再等脚本：脚本晚到会由提前线程自己载入，[earlyScriptLoaded] 决定是否跳过热更。
+     */
+    private fun awaitEarlyRouter(targetPackage: String): HookRouter? {
+        val latch = earlyLatches[targetPackage] ?: return earlyRouter
+        try {
+            if (!latch.await(800, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                record(Log.WARN, "event=early_latch_timeout pkg=" + targetPackage)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        return earlyRouter
     }
 
     /** 初始化链：加载引擎 → 构造 IPC 实体 → 握手宿主 → 拉取持久化脚本。 */
@@ -387,9 +652,8 @@ class LSPFRIFAModule : XposedModule() {
         }
 
         try {
-            // 1. 加载 Native 引擎
-            System.loadLibrary("gumjs_bridge")
-            GumJsBridge.init()
+            // 1. 加载 Native 引擎（F9：热重载后新代次会再次 loadLibrary 并抛 already loaded，必须走容错版）
+            ensureEngineLoaded()
 
             // 2. 官方通道路由（P0）：JS 脚本 LSP.hook(...) → 本路由 → libxposed hook()（LSPlant）。
             //    目标类必须已被进程加载（framework 类总是可用；应用类需等其加载后再发请求）。
@@ -402,7 +666,7 @@ class LSPFRIFAModule : XposedModule() {
                 val s = ipcRef
                 if (s != null) s.hostLog(msg) else record(Log.INFO, msg)
             }
-            val existed = earlyRouter
+            val existed = awaitEarlyRouter(targetPackage)
             val hookRouter = if (existed != null) {
                 existed.attachRuntime(app, upstream)
                 record(Log.INFO, "event=early_router_taken_over pkg=" + targetPackage)
@@ -456,24 +720,146 @@ class LSPFRIFAModule : XposedModule() {
                 loadInitialScript(app, targetPackage)
             }
 
+            // 5. R1：控制面轮询 —— 让"热更/停止/停用"在任何情况下都能生效。
+            //
+            // 为何必须有它（本次重构的核心）：libxposed:service 没有配置推送原语
+            // （javap 实核 102：IXposedService 只有 scope/热更/remote prefs/remote files，
+            // 没有任何变更回调），旧实现完全依赖"宿主经 Binder 调 loadScript/unloadScript"。
+            // 真机上 provider 不可达时那条 Binder 通道根本不存在 ⇒ 热更/停止永久失效。
+            // 本轮询只读 remote prefs（框架 daemon 提供，与宿主进程存活无关），因此
+            // provider 死掉也照常工作。
+            // F8：先把本次真正在用的 router 回填进 RuntimeSlot（轮询回调要用它），再确保轮询在跑。
+            runtimes.getOrPut(targetPackage) { RuntimeSlot() }.apply {
+                router = hookRouter
+                needsInit = false
+            }
+            startConfigWatcher(targetPackage, hookRouter)
+
         } catch (t: Throwable) {
-            log(Log.ERROR, TAG, "event=init_failed pkg=$targetPackage err=${t.message}", t)
+            // F1 配套：失败必须可见。log() 只进 logcat，用户上报时看不到，改 record()。
+            record(Log.ERROR, "event=init_failed pkg=" + targetPackage + " err=" + t.message)
         }
     }
 
-    /** 单次启用检查（双通道）；Provider 无响应/异常都归类为 UNKNOWN（不可当作"未选中"处理）。 */
+    /**
+     * R1：启动控制面轮询（幂等）。
+     *
+     * 把 remote prefs 里的 rev/unload/enabled/circuit 变化翻译成进程内动作：
+     * ENABLE → 加载脚本；DISABLE/UNLOAD → 卸 hook + 卸引擎；RELOAD → 重读脚本并重载。
+     * 一切都走 remote prefs，**零 Provider 依赖**。
+     */
+    private fun startConfigWatcher(targetPackage: String, router: HookRouter?) {
+        val slot = runtimes.getOrPut(targetPackage) { RuntimeSlot() }
+        if (router != null) slot.router = router
+        if (slot.watcher != null) return
+        val watcher = RemoteConfigWatcher(
+            targetPackage = targetPackage,
+            prefs = { runCatching { getRemotePreferences(REMOTE_GROUP) }.getOrNull() },
+            onEnable = {
+                // F8：DISABLED 启动的目标此前没跑初始化链（无引擎、无 IPC 通道），
+                // 必须补跑整条链；只 reload 脚本会留下"脚本在跑但 hook 不上报"的残缺态。
+                val app = slot.app
+                if (slot.needsInit) {
+                    if (app != null) {
+                        runInitChain(targetPackage, app)
+                    } else {
+                        record(Log.WARN, "event=enable_deferred pkg=$targetPackage (Application 尚未就绪)")
+                    }
+                } else {
+                    slot.router?.let { reloadScriptFromRemote(targetPackage, it) }
+                }
+            },
+            onDisable = { slot.router?.let { stopAll(targetPackage, it) } },
+            onReload = { slot.router?.let { reloadScriptFromRemote(targetPackage, it) } },
+            onUnload = { slot.router?.let { stopAll(targetPackage, it) } },
+            log = { msg -> record(Log.INFO, msg) },
+        )
+        slot.watcher = watcher
+        watcher.start()
+        record(Log.INFO, "event=config_watcher_started pkg=" + targetPackage)
+    }
+
+    /** 卸载脚本 + hook（停止指令的唯一实现；Binder 与轮询两条路都走这里）。 */
+    private fun stopAll(targetPackage: String, hookRouter: HookRouter) {
+        runCatching {
+            hookRouter.unhookAll()
+            GumJsBridge.unloadScript()
+            EarlyLogBuffer.add("event=script_stopped_by_remote pkg=" + targetPackage)
+        }
+    }
+
+    /** 从 remote prefs 重读脚本并重载（热更路径；不依赖 Provider，也不依赖宿主存活）。 */
+    private fun reloadScriptFromRemote(targetPackage: String, hookRouter: HookRouter) {
+        val code = readScriptFromRemote(targetPackage)
+        if (code.isNullOrBlank()) {
+            record(Log.WARN, "event=reload_no_remote_script pkg=" + targetPackage)
+            return
+        }
+        runCatching {
+            hookRouter.unhookAll()
+            if (GumJsBridge.loadScript(code, targetPackage)) {
+                record(Log.INFO, "event=reloaded_from_remote pkg=" + targetPackage + " size=" + code.length)
+                EarlyLogBuffer.add("event=script_reloaded size=" + code.length)
+            } else {
+                record(Log.WARN, "event=reload_failed pkg=" + targetPackage)
+            }
+        }
+    }
+
+    /** 读脚本正文：专属 group 指针优先，旧键兜底。只碰 remote prefs。 */
+    private fun readScriptFromRemote(packageName: String): String? = try {
+        val prefs = getRemotePreferences(REMOTE_GROUP)
+        val pointer = prefs.getString(scriptGroupPointerKey(packageName), null)
+        if (!pointer.isNullOrBlank()) {
+            getRemotePreferences(pointer).getString(INNER_KEY_CODE, null)
+        } else {
+            prefs.getString(scriptKey(packageName), null)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /**
+     * 单次启用检查：remote prefs 优先（框架 daemon，与宿主进程存活无关），Provider 仅兜底。
+     *
+     * 【F1 修复】UNKNOWN 不再等于"不注入"。
+     *
+     * 旧实现：remote prefs 读不到 enabled 集合 → 问 Provider → 不可达 → UNKNOWN →
+     * 10×3s 后 giveup → **引擎不加载、hook 不安装、脚本不执行**。这就是真机上
+     * `Unknown authority ... config_provider` 时"钩子整个死掉"的直接原因，而此刻
+     * remote prefs 里的脚本正文可能完好、HookRouter 一个字节都不需要 Provider。
+     *
+     * 新语义（"只有明确否定才放弃"）：
+     *  - 明确 DISABLED（enabled 集合里没有该包，或能连上 Provider 且它说 false）→ 不注入；
+     *  - remote prefs 里有该包的**脚本指针/旧键**（= 用户确实给这个包配过脚本）→ 视为 ENABLED，
+     *    这是不依赖 Provider 的强证据；
+     *  - 其余不可达（UNKNOWN）→ 仍然注入，只是**降级**：没有 Binder 日志/热更通道，
+     *    改用 [RemoteConfigWatcher] 轮询控制面；诊断走 record() 落 logcat 与早期缓冲。
+     */
     private fun checkTargetEnabled(context: android.content.Context, packageName: String): TargetCheck {
-        // R1.1：框架远程 prefs 优先（模块侧只读，不依赖宿主进程存活；宿主写、模块读同组同键）
+        // 1. 框架远程 prefs 优先（模块侧只读，不依赖宿主进程存活；宿主写、模块读同组同键）
         try {
             val prefs = getRemotePreferences(REMOTE_GROUP)
             val enabledSet = prefs.getStringSet(KEY_ENABLED, null)
             if (enabledSet != null) {
-                log(Log.INFO, TAG, "event=target_check_remote pkg=$packageName enabled=${enabledSet.contains(packageName)}")
-                return if (enabledSet.contains(packageName)) TargetCheck.ENABLED else TargetCheck.DISABLED
+                val hit = enabledSet.contains(packageName)
+                record(
+                    Log.INFO,
+                    "event=target_check_remote pkg=$packageName enabled=$hit",
+                )
+                return if (hit) TargetCheck.ENABLED else TargetCheck.DISABLED
+            }
+            // enabled 集合缺失（宿主从未写过/框架未下发）→ 看是否有该包的脚本证据
+            if (hasScriptEvidence(prefs, packageName)) {
+                record(Log.INFO, "event=target_check_script_evidence pkg=$packageName")
+                return TargetCheck.ENABLED
             }
         } catch (t: Throwable) {
-            // 框架未下发远程配置/embedded 等：静默回退 Provider 通道
+            // 框架未下发远程配置/embedded 等：继续走 Provider 兜底
+            record(Log.WARN, "event=target_check_remote_failed pkg=$packageName err=${t.message}")
         }
+
+        // 2. Provider 兜底（唯一的"明确否定"来源）
         return try {
             val uri = android.net.Uri.parse("$PROVIDER_URI/scripts")
             val bundle = context.contentResolver.call(
@@ -481,17 +867,37 @@ class LSPFRIFAModule : XposedModule() {
             )
             when {
                 bundle == null -> {
-                    // 宿主 Provider 未响应（跨进程 call 失败/宿主进程未运行/权限等）
-                    log(Log.WARN, TAG, "event=provider_no_bundle pkg=$packageName")
+                    record(Log.WARN, "event=provider_no_bundle pkg=$packageName -> degrade_and_inject")
                     TargetCheck.UNKNOWN
                 }
                 bundle.getBoolean("enabled") == true -> TargetCheck.ENABLED
                 else -> TargetCheck.DISABLED
             }
         } catch (e: Exception) {
-            log(Log.WARN, TAG, "event=target_check_unknown pkg=$packageName err=${e.message}")
+            // 关键修复：这里不再导向"30 秒后放弃"，而是降级注入（见上方 KDoc）
+            record(
+                Log.WARN,
+                "event=target_check_unreachable pkg=$packageName err=${e.javaClass.simpleName} -> degrade_and_inject",
+            )
             TargetCheck.UNKNOWN
         }
+    }
+
+    /**
+     * 不依赖 Provider 的"用户确实想注入这个包"的证据：脚本指针或旧键存在。
+     *
+     * 为何可信：宿主只有在用户给该包保存过脚本时才会写这两个键；目标进程启动时读它们
+     * 本来就是 loadInitialScript 的第一步。有脚本却没被勾选属于用户在 UI 里删了脚本但
+     * 没删目标的边界情况——与"provider 不可达导致全部目标静默不注入"相比，后者的
+     * 代价大得多（用户报的正是后者）。
+     */
+    private fun hasScriptEvidence(prefs: android.content.SharedPreferences, packageName: String): Boolean {
+        val pointer = runCatching { prefs.getString(scriptGroupPointerKey(packageName), null) }.getOrNull()
+        if (!pointer.isNullOrBlank()) {
+            val code = runCatching { getRemotePreferences(pointer).getString(INNER_KEY_CODE, null) }.getOrNull()
+            if (!code.isNullOrBlank()) return true
+        }
+        return !runCatching { prefs.getString(scriptKey(packageName), null) }.getOrNull().isNullOrBlank()
     }
 
     /**
@@ -508,18 +914,27 @@ class LSPFRIFAModule : XposedModule() {
         }.start()
     }
 
+    /**
+     * S3：快重试（10×3s）耗尽后**不放弃**，转 [SLOW_RETRY_MS] 低频永久重试。
+     *
+     * 旧实现在此 giveup，日志却写着"宿主恢复后自动重试"—— 那是假的：初始握手失败时没有
+     * linkToDeath（无 receiver 即无死亡监听），"宿主恢复"这个事件没有任何事件源会叫醒我们。
+     * 于是宿主被清后台 / 用户两分钟后才打开 → 该目标进程此后**永久**无日志、无热更通道，
+     * 只能杀进程。退出条件只有进程退出（守护线程）或热重载拆卸（[isAlive] 置 false）。
+     */
     private fun runDeferredCheckLoop(targetPackage: String, app: android.app.Application) {
         var attempt = 0
-        while (attempt < DEFERRED_CHECK_ATTEMPTS) {
+        while (isAlive(targetPackage)) {
             attempt++
+            val fast = attempt <= DEFERRED_CHECK_ATTEMPTS
             try {
-                Thread.sleep(DEFERRED_CHECK_DELAY_MS)
+                Thread.sleep(if (fast) DEFERRED_CHECK_DELAY_MS else SLOW_RETRY_MS)
             } catch (_: InterruptedException) {
                 return
             }
             when (checkTargetEnabled(app, targetPackage)) {
                 TargetCheck.ENABLED -> {
-                    log(Log.INFO, TAG, "event=target_check_recovered pkg=$targetPackage attempt=$attempt")
+                    record(Log.INFO, "event=target_check_recovered pkg=$targetPackage attempt=$attempt")
                     // F2：原实现在此 mainHandler.post 回主线程，而初始化链含多次跨进程 Binder 调用
                     // （register_ipc / get_script），会在主线程残留阻塞；现直接在检查线程上继续执行。
                     // 安全性：GumJsBridge 全部 @Synchronized；HookRouter 内部自带 mainHandler 管理
@@ -528,24 +943,24 @@ class LSPFRIFAModule : XposedModule() {
                     return
                 }
                 TargetCheck.DISABLED -> {
-                    log(Log.INFO, TAG, "event=skip_not_selected pkg=$targetPackage (deferred)")
+                    record(Log.INFO, "event=skip_not_selected pkg=$targetPackage (deferred)")
                     return
                 }
-                TargetCheck.UNKNOWN -> {
-                    log(Log.WARN, TAG, "event=target_check_retry pkg=$targetPackage attempt=$attempt")
+                TargetCheck.UNKNOWN -> if (attempt == DEFERRED_CHECK_ATTEMPTS) {
+                    // 快重试耗尽的转折点：仍区分"宿主不可达/被停用"与"包可见性/未安装"两类根因
+                    val providerResolved = runCatching {
+                        app.packageManager.resolveContentProvider("$MODULE_PACKAGE.config_provider", 0)
+                    }.getOrNull()
+                    record(
+                        Log.ERROR,
+                        "event=target_check_giveup pkg=$targetPackage " +
+                            "provider_resolved=${providerResolved != null} " +
+                            "sdk=${Build.VERSION.SDK_INT} model=${Build.MODEL} " +
+                            "-> slow_retry_every_s=${SLOW_RETRY_MS / 1000}",
+                    )
                 }
             }
         }
-        // 重试耗尽可能：区分"宿主不可达/被停用"与"包可见性/未安装"两类根因
-        val providerResolved = runCatching {
-            app.packageManager.resolveContentProvider("$MODULE_PACKAGE.config_provider", 0)
-        }.getOrNull()
-        log(
-            Log.ERROR, TAG,
-            "event=target_check_giveup pkg=$targetPackage " +
-                "provider_resolved=${providerResolved != null} " +
-                "sdk=${Build.VERSION.SDK_INT} model=${Build.MODEL}"
-        )
     }
 
     private fun loadInitialScript(context: android.content.Context, packageName: String) {
@@ -687,17 +1102,18 @@ class LSPFRIFAModule : XposedModule() {
             // 首次调用必须抛出异常以进入分类（retry 路径用 registerIpcCall 静默版）
             val bundle = android.os.Bundle().apply {
                 putBinder("ipc_binder", server.asBinder())
+                processNameOf(context)?.let { putString(KEY_PROCESS_NAME, it) }
             }
             context.contentResolver.call(
                 android.net.Uri.parse("$PROVIDER_URI/scripts"),
                 "register_ipc", packageName, bundle
             )
-            log(Log.INFO, TAG, "event=binder_handshake_ok pkg=$packageName")
+            record(Log.INFO, "event=binder_handshake_ok pkg=$packageName")
         } catch (e: Exception) {
             // t17：错误分类 + 可操作提示（单次日志，不刷屏）
             val message = e.message ?: ""
-            log(
-                Log.WARN, TAG,
+            record(
+                Log.WARN,
                 when {
                     message.contains("Unknown authority", ignoreCase = true) ->
                         "event=binder_handshake_deferred pkg=$packageName err=${e.message} " +
@@ -724,7 +1140,7 @@ class LSPFRIFAModule : XposedModule() {
                     "stopped=${(api.flags and android.content.pm.ApplicationInfo.FLAG_STOPPED) != 0} " +
                     "pkgVer=${pkg.versionName}"
             }.getOrElse { e -> "visible=N(${e.javaClass.simpleName})" }
-            log(Log.WARN, TAG, "event=provider_probe(info) pkg=$MODULE_PACKAGE $probe")
+            record(Log.WARN, "event=provider_probe(info) pkg=$MODULE_PACKAGE $probe")
             // t17：自动恢复握手（有限重试 10×3s）。与 TargetIpcServer 内宿主死亡重连彼此独立：
             // 本路径仅在【初始注册失败】时启动——此时 logReceiver 尚未建立、hostDeathRecipient
             // 不会触发（无 receiver 即无死亡监听），因此不存在重复触发；两者并行安全：
@@ -739,6 +1155,7 @@ class LSPFRIFAModule : XposedModule() {
         return try {
             val bundle = android.os.Bundle().apply {
                 putBinder("ipc_binder", server.asBinder())
+                processNameOf(context)?.let { putString(KEY_PROCESS_NAME, it) }
             }
             context.contentResolver.call(
                 android.net.Uri.parse("$PROVIDER_URI/scripts"),
@@ -759,22 +1176,26 @@ class LSPFRIFAModule : XposedModule() {
         Thread {
             var attempt = 0
             try {
-                while (attempt < DEFERRED_CHECK_ATTEMPTS) {
+                // F9：热重载拆卸后旧代次的握手线程必须自己停，不能再把旧 Binder 注册回宿主
+                while (attempt < DEFERRED_CHECK_ATTEMPTS && isAlive(packageName)) {
                     attempt++
                     Thread.sleep(DEFERRED_CHECK_DELAY_MS)
                     if (registerIpcCall(context, packageName, server)) {
-                        log(Log.INFO, TAG, "event=binder_handshake_recovered pkg=$packageName attempt=$attempt")
+                        record(Log.INFO, "event=binder_handshake_recovered pkg=$packageName attempt=$attempt")
                         return@Thread
                     }
                 }
             } catch (_: InterruptedException) {
                 return@Thread
             }
-            log(
-                Log.WARN, TAG,
-                "event=binder_reconnect_giveup pkg=$packageName attempts=$attempt " +
-                    "(目标进程存活期内不再重试；下次目标启动或宿主恢复后自动重试)"
-            )
+            // 拆卸导致的退出不是"放弃"：别把热重载的静默收尾报成失败
+            if (isAlive(packageName)) {
+                record(
+                    Log.WARN,
+                    "event=binder_reconnect_giveup pkg=$packageName attempts=$attempt " +
+                        "(本代次不再重试；配置面恢复/下次目标启动时重新握手)"
+                )
+            }
         }.apply {
             isDaemon = true
             name = "lspfrifa-binder-reconnect"

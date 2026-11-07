@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.os.Process
 import com.bail.lspfrifa.ipc.IpcManager
 import com.bail.lspfrifa.ipc.ScriptStore
+import com.bail.lspfrifa.xposed.LSPFRIFAModule
 
 /**
  * 跨进程配置共享层。
@@ -94,7 +95,12 @@ class ScriptConfigProvider : ContentProvider() {
                             "register_ipc: unexpected descriptor '$descriptor' (expect '$EXECUTOR_DESCRIPTOR')"
                         )
                     }
-                    IpcManager.registerTarget(packageName, binder)
+                    // S4：多进程目标每个进程各自握手，进程名交给宿主分键（缺失=按主进程处理，行为同旧版）
+                    IpcManager.registerTarget(
+                        packageName,
+                        binder,
+                        extras?.getString(LSPFRIFAModule.KEY_PROCESS_NAME),
+                    )
                 }
                 Bundle().apply { putBoolean("success", binder != null) }
             }

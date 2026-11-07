@@ -104,15 +104,31 @@ flowchart TB
         U["Compose UI (Miuix)"]
         S["ScriptStore / LogStore"]
         I["TargetIpcServer (Binder)"]
+        X["XposedService<br/>(libxposed:service)"]
         U --> S --> I
+        S --> X
     end
 
-    I <==>|"双通道 IPC<br/>ContentProvider + Binder<br/>脚本 / 启用 / 日志 / 热更"| M
+    I <==>|"LOG 面<br/>Binder: IScriptExecutor / ILogReceiver"| M
+    X -->|"CONFIG 面：remote prefs（写）/ PUSH 面：hotReloadModule(extras)"| M
 ```
 
 **关键设计**：JS 侧的 `LSP.hook()` 经消息上行 → `HookRouter` 解析 → `libxposed.hook()`，
 拦截回调再经 **frida:rpc 协议**投回 JS（同步等待 ≤500ms，超时安全兜底）。
-脚本与状态跨进程走 **remote prefs 双通道**，冷启动与热更行为一致。
+
+### 跨进程三平面
+
+宿主与目标进程之间只保留三条通道，各自负责一件事：
+
+| 平面 | 方向 | 载体 | 承载 |
+|---|---|---|---|
+| **CONFIG** | 宿主 → 目标 | libxposed **remote prefs**，按组隔离（`ScriptStore.kt:19-21`）：宿主 `XposedService.getRemotePreferences(...)` 写，目标 `XposedInterface.getRemotePreferences(...)` 只读 | 小数据组 `lspfrifa_config` 只放 `enabled` / `hint_inject` / `rev.<pkg>` / `unload.<pkg>` / `circuitOpen.<pkg>` / `scriptgroup.<pkg>` 指针；**脚本正文**在每目标独立组 `lspfrifa_s_<pkgSafe>`（`code` / `modules`），由指针引用。分组的理由：remote prefs 每次读写都搬运整组，正文与开关同组会随目标数撑爆单次 Binder 事务 |
+| **PUSH** | 宿主 → 目标 | `XposedService.hotReloadModule(target, extras)` → 目标 `onHotReloading(param.getExtras())` / `onHotReloaded(...)` | 即时通知，extras 两个键：`lspfrifa.action` = `reload`\|`stop`，`lspfrifa.rev` = 代次（`IpcManager.PUSH_KEY_*`）。**`stop` 已在发送端实现，当前 UI 尚无调用点**——停用仍走 CONFIG 面的 unload 标记 |
+| **LOG** | 目标 → 宿主 | AIDL **Binder**：目标 `IScriptExecutor`，宿主 `ILogReceiver`（`oneway`） | GumJS 实时日志流。libxposed 102 没有任何目标→宿主回调可替代，**这是唯一保留的 ContentProvider 依赖**（`register_ipc` 只用于交付这个 Binder） |
+
+**为何 PUSH 不能取代轮询**：框架可能返回 `HOT_RELOAD_UNSUPPORTED`/`FAILED`，且目标可能根本没在跑；
+因此目标侧 `RemoteConfigWatcher` 按 `rev` 轮询（活跃 1s / 空闲 5s）作为**保底路径**，PUSH 只是把
+"最多等 1 秒"降到"立刻"。冷启动与热更读同一份 CONFIG 状态，行为一致。
 
 ---
 
@@ -275,6 +291,7 @@ CI 只构建 `:app:assembleDebug`，不包含本模块。
 | 文档 | 内容 |
 |---|---|
 | [交接与验证状态](docs/Handoff-2026-09-26.md) | 架构 / 坑位库 / 验证矩阵 |
+| [跨进程三平面](docs/Three-Planes-IPC.md) | CONFIG / PUSH / LOG 三条通道与保底轮询 |
 | [设计与实施记录](docs/Modules-And-Early-Injection-Design.md) | 提前注入 / 类加载感知 / 全部修复轮次 |
 | [真机验证清单](docs/Verify-W1-W4-Checklist-2026-09-26.md) | W1–W4 分项验收表 |
 | [路线B 事实簿](docs/RouteB-Facts.md) | frida-java-bridge 语义对齐细节 |
